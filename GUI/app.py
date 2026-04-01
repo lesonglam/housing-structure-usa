@@ -1,4 +1,3 @@
-# app.py
 import time
 import threading
 from dataclasses import dataclass
@@ -9,48 +8,27 @@ from tkinter import ttk, messagebox
 import serial.tools.list_ports
 
 import config
-from serial_worker import SerialWorker, Telemetry
+from modbus_worker import ModbusWorker, Telemetry
 
-
-# ---------------- Program model (absolute time schedule) ----------------
 
 @dataclass
 class Step:
-    at_s: float        # absolute time since start (seconds)
-    target_in: float   # inches
+    at_s: float
+    target_in: float
 
 
 def clamp(x: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, x))
 
 
-def adc_to_inches(adc: int) -> float:
-    """
-    Converts raw ADC to inches using calibrated min/max in config.py
-    """
-    if config.CLAMP_ADC:
-        adc = max(config.ADC_MIN, min(config.ADC_MAX, adc))
-
-    span = config.ADC_MAX - config.ADC_MIN
-    if span <= 0:
-        return 0.0
-
-    ratio = (adc - config.ADC_MIN) / span
+def counts_to_inches(count: int) -> float:
+    x = count - config.ENCODER_ZERO_OFFSET_COUNTS
     if config.INVERT_POSITION:
-        ratio = 1.0 - ratio
-
-    return ratio * config.STROKE_INCHES
+        x = -x
+    return x / config.ENCODER_COUNTS_PER_INCH
 
 
 def parse_program(text: str) -> list[Step]:
-    """
-    Lines:
-      time_seconds, position_inches
-
-    Meaning:
-      at time = time_seconds from Start, set target = position_inches
-      controller holds that target until next timestamp
-    """
     steps: list[Step] = []
     for idx, raw in enumerate(text.splitlines(), start=1):
         line = raw.strip()
@@ -80,61 +58,40 @@ def parse_program(text: str) -> list[Step]:
     if not steps:
         raise ValueError("No valid steps found.")
 
-    # strictly increasing timestamps
     steps.sort(key=lambda s: s.at_s)
     for i in range(1, len(steps)):
         if steps[i].at_s <= steps[i - 1].at_s:
-            raise ValueError(
-                "Program times must be strictly increasing (e.g., 2.0, 8.0, 10.0)."
-            )
+            raise ValueError("Program times must be strictly increasing.")
 
     return steps
 
 
-# ---------------- GUI App ----------------
-
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Linear Actuator Controller (Feedback + Schedule)")
+        self.title("Linear Actuator Controller (Modbus + Encoder)")
         self.geometry("980x590")
 
-        self.serial = SerialWorker()
-
-        # latest telemetry snapshot
+        self.worker = ModbusWorker()
         self._last_telem: Optional[Telemetry] = None
 
-        # program thread state
         self._running = False
         self._run_thread: Optional[threading.Thread] = None
         self._stop_evt = threading.Event()
 
-        # manual hold state (jog override)
-        self._held_cmd: Optional[str] = None
+        self._held_cmd: Optional[int] = None
         self._hold_job = None
-
-        # command resend tracking
-        self._last_cmd_sent: Optional[str] = None
+        self._last_cmd_sent: Optional[int] = None
         self._last_cmd_time = 0.0
-
-        # timer state
         self._program_t0: Optional[float] = None
 
         self._build_ui()
         self._refresh_ports()
-        self.after(config.GUI_POLL_MS, self._poll_serial)
-        self.after(100, self._tick_clock)  # update PC clock + program timer
-
-
-        self._cmd_history = []  # Track last N commands
-        self._required_samples = 3  # Number of consecutive samples needed
-
-    # ---------------- thread-safe UI helper ----------------
+        self.after(config.GUI_POLL_MS, self._poll_modbus)
+        self.after(100, self._tick_clock)
 
     def _ui_set(self, var: tk.StringVar, value: str):
         self.after(0, var.set, value)
-
-    # ---------------- UI ----------------
 
     def _build_ui(self):
         top = ttk.Frame(self, padding=10)
@@ -156,6 +113,7 @@ class App(tk.Tk):
 
         ttk.Button(top, text="Connect", command=self._connect).pack(side="left")
         ttk.Button(top, text="Disconnect", command=self._disconnect).pack(side="left", padx=(6, 0))
+        ttk.Button(top, text="Zero Encoder", command=self._zero_encoder).pack(side="left", padx=(12, 0))
 
         self.status_var = tk.StringVar(value="Disconnected")
         ttk.Label(top, textvariable=self.status_var).pack(side="right")
@@ -166,7 +124,6 @@ class App(tk.Tk):
         body.columnconfigure(1, weight=1)
         body.rowconfigure(1, weight=1)
 
-        # Program input
         prog_frame = ttk.LabelFrame(body, text="Program: time_seconds, position_inches", padding=10)
         prog_frame.grid(row=0, column=0, rowspan=2, sticky="nsew", padx=(0, 10))
         prog_frame.columnconfigure(0, weight=1)
@@ -177,7 +134,7 @@ class App(tk.Tk):
             text=(
                 f"Limits: {config.MIN_INCHES:.2f}..{config.MAX_INCHES:.2f} in | "
                 f"Tol: {config.TOL_INCHES:.2f} in | "
-                f"Control channel: {config.POSITION_CHANNEL}"
+                f"Counts/in: {config.ENCODER_COUNTS_PER_INCH}"
             )
         ).grid(row=0, column=0, sticky="w")
 
@@ -185,10 +142,9 @@ class App(tk.Tk):
         self.prog_text.grid(row=1, column=0, sticky="nsew", pady=(8, 8))
         self.prog_text.insert(
             "1.0",
-            "# Example (absolute timestamps)\n"
-            "2.0, 1.70\n"
-            "10.0, 2.20\n"
-            "20.0, 1.7\n"
+            "2.0, 1.00\n"
+            "8.0, 5.00\n"
+            "10.0, 9.50\n"
         )
 
         btns = ttk.Frame(prog_frame)
@@ -199,18 +155,15 @@ class App(tk.Tk):
         self.run_state_var = tk.StringVar(value="Idle")
         ttk.Label(btns, textvariable=self.run_state_var).pack(side="right")
 
-        # Live feedback + timer panel
         live = ttk.LabelFrame(body, text="Live feedback + Timer", padding=10)
         live.grid(row=0, column=1, sticky="nsew")
         live.columnconfigure(1, weight=1)
 
         self.pc_time_var = tk.StringVar(value="-")
         self.elapsed_var = tk.StringVar(value="-")
-
         self.dir_var = tk.StringVar(value="-")
         self.pos_var = tk.StringVar(value="-")
-        self.adc_var = tk.StringVar(value="-")
-        self.mv_var = tk.StringVar(value="-")
+        self.count_var = tk.StringVar(value="-")
         self.age_var = tk.StringVar(value="-")
 
         r = 0
@@ -226,16 +179,12 @@ class App(tk.Tk):
         ttk.Label(live, text="POS (in):").grid(row=r, column=0, sticky="w")
         ttk.Label(live, textvariable=self.pos_var).grid(row=r, column=1, sticky="w")
         r += 1
-        ttk.Label(live, text="ADC:").grid(row=r, column=0, sticky="w")
-        ttk.Label(live, textvariable=self.adc_var).grid(row=r, column=1, sticky="w")
-        r += 1
-        ttk.Label(live, text="mV:").grid(row=r, column=0, sticky="w")
-        ttk.Label(live, textvariable=self.mv_var).grid(row=r, column=1, sticky="w")
+        ttk.Label(live, text="Counts:").grid(row=r, column=0, sticky="w")
+        ttk.Label(live, textvariable=self.count_var).grid(row=r, column=1, sticky="w")
         r += 1
         ttk.Label(live, text="Telemetry age (s):").grid(row=r, column=0, sticky="w")
         ttk.Label(live, textvariable=self.age_var).grid(row=r, column=1, sticky="w")
 
-        # Current step view
         stepf = ttk.LabelFrame(body, text="Current step", padding=10)
         stepf.grid(row=1, column=1, sticky="nsew", pady=(10, 0))
         stepf.columnconfigure(1, weight=1)
@@ -247,7 +196,6 @@ class App(tk.Tk):
         ttk.Label(stepf, text="Time to next (s):").grid(row=1, column=0, sticky="w")
         ttk.Label(stepf, textvariable=self.step_timeleft_var).grid(row=1, column=1, sticky="w")
 
-        # Manual control
         manual = ttk.LabelFrame(body, text="Manual Control (hold to move)", padding=10)
         manual.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         for i in range(3):
@@ -261,24 +209,16 @@ class App(tk.Tk):
         self.btn_rev.grid(row=0, column=1, sticky="ew", padx=6)
         self.btn_stop.grid(row=0, column=2, sticky="ew", padx=6)
 
-        self._bind_momentary(self.btn_fwr, "FWR")
-        self._bind_momentary(self.btn_rev, "REV")
-
-    # ---------------- clock / timer ----------------
+        self._bind_momentary(self.btn_fwr, config.CMD_FWR)
+        self._bind_momentary(self.btn_rev, config.CMD_REV)
 
     def _tick_clock(self):
-        # PC clock (local time)
         self.pc_time_var.set(time.strftime("%H:%M:%S"))
-
-        # Program elapsed time (from start)
         if self._program_t0 is not None and self._running:
             self.elapsed_var.set(f"{(time.time() - self._program_t0):.2f}")
         else:
             self.elapsed_var.set("-")
-
         self.after(100, self._tick_clock)
-
-    # ---------------- Serial / connection ----------------
 
     def _refresh_ports(self):
         ports = [p.device for p in serial.tools.list_ports.comports()]
@@ -298,77 +238,67 @@ class App(tk.Tk):
             return
 
         try:
-            self.serial.connect(port, baud=baud, timeout=config.SERIAL_TIMEOUT_S)
+            self.worker.connect(
+                port=port,
+                baud=baud,
+                slave_id=config.MODBUS_SLAVE_ID,
+                timeout=config.SERIAL_TIMEOUT_S,
+                poll_ms=config.GUI_POLL_MS,
+                ireg_state=config.IREG_STATE,
+                ireg_count_lo=config.IREG_COUNT_LO,
+                ireg_count_hi=config.IREG_COUNT_HI,
+            )
         except Exception as e:
             messagebox.showerror("Error", str(e))
 
     def _disconnect(self):
         self._manual_hold_end()
         self._stop()
-        self.serial.disconnect()
+        self.worker.disconnect()
 
-    def _send(self, cmd: str):
+    def _write_command(self, cmd: int):
         try:
-            self.serial.send(cmd)
+            self.worker.write_command(config.HREG_COMMAND, cmd)
         except Exception as e:
-            self.status_var.set(f"Send error: {e}")
+            self.status_var.set(f"Write error: {e}")
 
-    # ---------------- Telemetry / feedback helpers ----------------
+    def _zero_encoder(self):
+        try:
+            self.worker.zero_encoder(config.HREG_ZERO)
+        except Exception as e:
+            self.status_var.set(f"Zero error: {e}")
 
     def _telemetry_fresh(self) -> bool:
         if not self._last_telem:
             return False
         return (time.time() - self._last_telem.recv_time) <= config.TELEMETRY_TIMEOUT_S
 
-    def _get_adc_mv(self, t: Telemetry):
-        if config.POSITION_CHANNEL.upper() == "P2":
-            return t.a2, t.mv2
-        return t.a1, t.mv1
-
     def _get_position_in(self, t: Telemetry) -> float:
-        adc, _mv = self._get_adc_mv(t)
-        return adc_to_inches(adc)
- 
+        return counts_to_inches(t.count)
 
-    def _decide_cmd(self, pos_in: float, target_in: float) -> str:
+    def _decide_cmd(self, pos_in: float, target_in: float) -> int:
         err = target_in - pos_in
         if err > config.TOL_INCHES:
-            cmd = "FWR"
-        elif err < -config.TOL_INCHES:
-            cmd = "REV"
-        else:
-            cmd = "STOP"
+            return config.CMD_FWR
+        if err < -config.TOL_INCHES:
+            return config.CMD_REV
+        return config.CMD_STOP
 
-        # Track command history
-        self._cmd_history.append(cmd)
-        if len(self._cmd_history) > self._required_samples:
-            self._cmd_history.pop(0)
-
-        # Only return command if all recent samples agree
-        if len(self._cmd_history) == self._required_samples and all(c == cmd for c in self._cmd_history):
-            return cmd
-        elif len(self._cmd_history) < self._required_samples:
-            return "STOP"  # Not enough samples yet
-        else:
-            return self._cmd_history[0]  # Keep previous command until threshold met
-
-    def _maybe_send_cmd(self, cmd: str):
+    def _maybe_send_cmd(self, cmd: int):
         now = time.time()
         if cmd != self._last_cmd_sent or (now - self._last_cmd_time) * 1000.0 >= config.COMMAND_REPEAT_MS:
-            self._send(cmd)
+            self._write_command(cmd)
             self._last_cmd_sent = cmd
             self._last_cmd_time = now
 
-    # ---------------- Manual control (momentary) ----------------
-
-    def _bind_momentary(self, widget, cmd: str):
+    def _bind_momentary(self, widget, cmd: int):
         widget.bind("<ButtonPress-1>", lambda e, c=cmd: self._manual_hold_start(c))
         widget.bind("<ButtonRelease-1>", lambda e: self._manual_hold_end())
         widget.bind("<Leave>", lambda e: self._manual_hold_end())
 
-    def _manual_hold_start(self, cmd: str):
+    def _manual_hold_start(self, cmd: int):
         self._held_cmd = cmd
-        self._send(cmd)
+        self._write_command(cmd)
         self._schedule_manual_repeat()
 
     def _schedule_manual_repeat(self):
@@ -377,8 +307,8 @@ class App(tk.Tk):
         self._hold_job = self.after(config.COMMAND_REPEAT_MS, self._manual_repeat_tick)
 
     def _manual_repeat_tick(self):
-        if self._held_cmd:
-            self._send(self._held_cmd)
+        if self._held_cmd is not None:
+            self._write_command(self._held_cmd)
             self._schedule_manual_repeat()
 
     def _manual_hold_end(self):
@@ -389,21 +319,18 @@ class App(tk.Tk):
                 pass
             self._hold_job = None
 
-        if self._held_cmd:
+        if self._held_cmd is not None:
             self._held_cmd = None
-            self._send("STOP")
+            self._write_command(config.CMD_STOP)
 
     def _manual_stop(self):
-        # hard stop cancels program
         self._stop_evt.set()
         self._running = False
         self._program_t0 = None
-        self._send("STOP")
+        self._write_command(config.CMD_STOP)
         self._ui_set(self.run_state_var, "Stopped (manual)")
         self._ui_set(self.step_target_var, "-")
         self._ui_set(self.step_timeleft_var, "-")
-
-    # ---------------- Program run (feedback control with absolute timestamps) ----------------
 
     def _start(self):
         if self._running:
@@ -431,13 +358,13 @@ class App(tk.Tk):
         self._stop_evt.set()
         self._running = False
         self._program_t0 = None
-        self._send("STOP")
+        self._write_command(config.CMD_STOP)
         self._ui_set(self.run_state_var, "Idle")
         self._ui_set(self.step_target_var, "-")
         self._ui_set(self.step_timeleft_var, "-")
 
     def _run_program(self, steps: list[Step]):
-        self._send("STOP")
+        self._write_command(config.CMD_STOP)
         time.sleep(0.05)
 
         t0 = self._program_t0 if self._program_t0 is not None else time.time()
@@ -449,91 +376,80 @@ class App(tk.Tk):
             now = time.time()
             elapsed = now - t0
 
-            # Manual override active: program pauses output until released
             if self._held_cmd is not None:
                 time.sleep(0.02)
                 continue
 
-            # Advance schedule if we've reached the next timestamp(s)
             while i < len(steps) and elapsed >= steps[i].at_s:
                 current_target = steps[i].target_in
                 i += 1
                 self._ui_set(self.step_target_var, f"{current_target:.2f}")
 
-            # Before first scheduled time: STOP
             if current_target is None:
-                self._maybe_send_cmd("STOP")
-                self._ui_set(
-                    self.step_timeleft_var,
-                    f"{max(0.0, steps[0].at_s - elapsed):.2f} (to first move)"
-                )
+                self._maybe_send_cmd(config.CMD_STOP)
+                self._ui_set(self.step_timeleft_var, f"{max(0.0, steps[0].at_s - elapsed):.2f} (to first move)")
                 time.sleep(0.02)
                 continue
 
-            # Telemetry safety
             if not self._telemetry_fresh() or self._last_telem is None:
-                self._send("STOP")
+                self._write_command(config.CMD_STOP)
                 self._ui_set(self.run_state_var, "Telemetry timeout -> STOP")
                 time.sleep(0.05)
                 continue
 
-            # Feedback control to current target
             pos = self._get_position_in(self._last_telem)
             cmd = self._decide_cmd(pos, current_target)
             self._maybe_send_cmd(cmd)
 
-            # UI: time to next scheduled change
             if i < len(steps):
                 self._ui_set(self.step_timeleft_var, f"{max(0.0, steps[i].at_s - elapsed):.2f} (to next)")
             else:
                 self._ui_set(self.step_timeleft_var, "last target")
 
-            # End condition: after last timestamp, once within tolerance -> STOP and finish
             if elapsed >= last_at and abs(current_target - pos) <= config.TOL_INCHES:
-                self._send("STOP")
+                self._write_command(config.CMD_STOP)
                 break
 
             time.sleep(0.02)
 
-        # cleanup
-        self._send("STOP")
+        self._write_command(config.CMD_STOP)
         self._running = False
         self._program_t0 = None
         self._ui_set(self.run_state_var, "Idle")
         self._ui_set(self.step_target_var, "-")
         self._ui_set(self.step_timeleft_var, "-")
 
-    # ---------------- GUI polling (runs in Tk thread) ----------------
-
-    def _poll_serial(self):
-        while not self.serial.status_q.empty():
-            self.status_var.set(self.serial.status_q.get())
+    def _poll_modbus(self):
+        while not self.worker.status_q.empty():
+            self.status_var.set(self.worker.status_q.get())
 
         last = None
-        while not self.serial.telemetry_q.empty():
-            last = self.serial.telemetry_q.get()
+        while not self.worker.telemetry_q.empty():
+            last = self.worker.telemetry_q.get()
 
         if last:
             self._last_telem = last
             self._update_live(last)
 
-        self.after(config.GUI_POLL_MS, self._poll_serial)
+        self.after(config.GUI_POLL_MS, self._poll_modbus)
 
     def _update_live(self, t: Telemetry):
-        self.dir_var.set(t.direction)
+        state_map = {
+            config.CMD_STOP: "STOP",
+            config.CMD_FWR: "FWR",
+            config.CMD_REV: "REV",
+        }
+        self.dir_var.set(state_map.get(t.direction, str(t.direction)))
 
         pos = self._get_position_in(t)
-        adc, mv = self._get_adc_mv(t)
-
-        self.pos_var.set(f"{pos:.2f} in (ADC {adc})")
-        self.adc_var.set(str(adc))
-        self.mv_var.set(str(mv))
+        self.pos_var.set(f"{pos:.3f}")
+        self.count_var.set(str(t.count))
         self.age_var.set(f"{(time.time() - t.recv_time):.2f}")
 
     def on_close(self):
         self._manual_hold_end()
         self._stop()
-        self.serial.disconnect()
+        self.worker.disconnect()
         self.destroy()
 
 

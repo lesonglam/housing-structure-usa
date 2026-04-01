@@ -1,44 +1,48 @@
 # config.py
 
-# Which position channel to control from:
-# "P1" uses IN1 (A1/AD1 on Arduino), "P2" uses IN2
-POSITION_CHANNEL = "P1"
-
-# Position limits (inches). Used for clamping targets and safety.
-MIN_INCHES = 0.00
-MAX_INCHES = 10.00
-
-# Clamp raw ADC to calibrated range
-# Measure these once by jogging to ends and reading live ADC
-ADC_MIN = 0      # example: fully retracted
-ADC_MAX =  460      # example: fully extended
-
-# Physical stroke length (inches)
-STROKE_INCHES = 10.0
-
-# Clamp raw ADC to calibrated range
-CLAMP_ADC = True
-
-# Optional: invert sensor direction
-# True if ADC decreases when actuator extends
-INVERT_POSITION = False
-
-# Control tolerance around target (inches)
-TOL_INCHES = 0.1
-
-# How often the GUI/control loop updates (ms)
-GUI_POLL_MS = 50
-
-# How often to re-send motion command while moving (ms)
-# Helps robustness if a byte drops, and keeps actuator moving during long steps.
-COMMAND_REPEAT_MS = 120
-
-# Safety: if telemetry stops arriving for too long, force STOP (seconds)
-TELEMETRY_TIMEOUT_S = 0.75
-
-# Serial defaults
-DEFAULT_BAUD = 9600
+# ---------------- Modbus ----------------
+MODBUS_SLAVE_ID = 1
+DEFAULT_BAUD = 115200 
 SERIAL_TIMEOUT_S = 0.5
 
-# Optional: require "fresh" telemetry before starting
+GUI_POLL_MS = 100
+
+# Register map
+HREG_COMMAND = 0
+HREG_ZERO = 1
+
+IREG_STATE = 0
+IREG_COUNT_LO = 1
+IREG_COUNT_HI = 2
+
+CMD_STOP = 0
+CMD_FWR = 1
+CMD_REV = 2
+
+# ---------------- Encoder scaling ----------------
+# Set this to your linear encoder scale
+# Example:
+# if your encoder gives 1000 counts per inch, use 1000.0
+ENCODER_COUNTS_PER_INCH = 5090.0
+
+# Optional zero offset in counts
+ENCODER_ZERO_OFFSET_COUNTS = 0
+
+# If forward motion makes counts go down instead of up
+INVERT_POSITION = False
+
+# Physical travel limits
+MIN_INCHES = 0.0
+MAX_INCHES = 16.0
+
+# Control tolerance
+TOL_INCHES = 0.03
+
+# Re-send command while moving
+COMMAND_REPEAT_MS = 120
+
+# If telemetry is stale for too long, stop
+TELEMETRY_TIMEOUT_S = 2.0
+
+# Require fresh telemetry before Start
 REQUIRE_TELEMETRY_BEFORE_START = True

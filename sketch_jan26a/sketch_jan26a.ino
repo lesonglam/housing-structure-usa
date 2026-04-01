@@ -1,40 +1,41 @@
-#include <SPI.h>
-#include <SoftwareSerial.h>
-#include <avr/interrupt.h>
-#include "U8glib.h"
+#include <Encoder.h>
+#include <ModbusRTUSlave.h>
 
-// ---------------- Pins ----------------
+// ---------------- Relay pins ----------------
+// Keeping the same relay intent as your uploaded sketch
+// STOP = all off
+// FWR/REV driven by RLP3/RLP4
 #define RLP1  6
 #define RLP2  7
 #define RLP3  4
 #define RLP4  5
 
-#define AD1   A0   // SDA (analog in)
-#define AD2   A1   // SCL (analog in)
+// ---------------- Encoder pins ----------------
+// Use the two external interrupt pins on UNO/Nano
+#define ENC_A 2
+#define ENC_B 3
 
-// Optional: keep if you need it for other hardware
-SoftwareSerial mySerial(0, 1);
+// ---------------- Modbus ----------------
+static const uint8_t SLAVE_ID = 1;
+static const unsigned long MODBUS_BAUD = 115200;
 
- 
+// Holding registers
+// 0 = command: 0 stop, 1 fwr, 2 rev
+// 1 = zero encoder request: write 1 to zero, auto-clears to 0
+uint16_t holdingRegisters[2] = {0, 0};
 
-// --------- Actuator calibration ----------
-const int STROKE_IN_X100 = 1000;   // 10.00 inches = 1000 (x100)
+// Input registers
+// 0 = dirState
+// 1 = encoder count low word
+// 2 = encoder count high word
+uint16_t inputRegisters[3] = {0, 0, 0};
 
-// Set these after measuring
-int adcMin = 0;       // ADC at fully retracted
-int adcMax = 460;    // ADC at fully extended
+ModbusRTUSlave modbus(Serial);
+Encoder linearEncoder(ENC_A, ENC_B);
 
 // ---------------- Command / State ----------------
-enum DirState { DIR_STOP = 0, DIR_FWR = 1, DIR_REV = 2 };
+enum DirState : uint16_t { DIR_STOP = 0, DIR_FWR = 1, DIR_REV = 2 };
 DirState dirState = DIR_STOP;
-
-// Serial parsing buffer
-static char cmdBuf[32];
-static uint8_t cmdLen = 0;
-
-// Telemetry rate (ms)
-const unsigned long TELEMETRY_PERIOD_MS = 100;
-unsigned long lastTelemetryMs = 0;
 
 // ---------------- Helpers ----------------
 void setRelays(bool on) {
@@ -44,145 +45,62 @@ void setRelays(bool on) {
   digitalWrite(RLP4, on ? HIGH : LOW);
 }
 
-// NOTE: You MUST map these to your actual relay wiring.
-// Right now: STOP = all relays OFF.
-// FWR/REV = placeholders that turn some relays ON/OFF.
-// Adjust to match how your H-bridge / relays are wired.
 void applyDirection(DirState s) {
   dirState = s;
 
   switch (s) {
     case DIR_STOP:
-      // All OFF = stop
       setRelays(false);
       break;
 
     case DIR_FWR:
-      // Placeholder logic: adjust for your relay wiring
-      // Example: RLP1+RLP2 ON, RLP3+RLP4 OFF
+      // Match your current sketch behavior
+      digitalWrite(RLP1, LOW);
+      digitalWrite(RLP2, LOW);
       digitalWrite(RLP3, HIGH);
-      digitalWrite(RLP4, LOW); 
+      digitalWrite(RLP4, LOW);
       break;
 
     case DIR_REV:
-      // Placeholder logic: adjust for your relay wiring
-      // Example: RLP1+RLP2 OFF, RLP3+RLP4 ON
+      // Match your current sketch behavior
+      digitalWrite(RLP1, LOW);
+      digitalWrite(RLP2, LOW);
       digitalWrite(RLP3, LOW);
       digitalWrite(RLP4, HIGH);
-     
       break;
   }
 }
 
-int readAvg(int pin, int n = 10) {
-  long sum = 0;
-  for (int i = 0; i < n; i++) sum += analogRead(pin);
-  return (int)(sum / n);
+void updateInputRegisters() {
+  long count = linearEncoder.read();
+
+  inputRegisters[0] = (uint16_t)dirState;
+  inputRegisters[1] = (uint16_t)(count & 0xFFFF);
+  inputRegisters[2] = (uint16_t)((count >> 16) & 0xFFFF);
 }
 
-int adcToMilliVolts(int adc) {
-  return (long)adc * 5000L / 1023L; // 0..1023 -> 0..5000 mV
-}
-
-int adcToInchesX100(int adc) {
-  if (adc < adcMin) adc = adcMin;
-  if (adc > adcMax) adc = adcMax;
-
-  long den = (long)(adcMax - adcMin);
-  if (den <= 0) return 0;
-
-  long num = (long)(adc - adcMin) * (long)STROKE_IN_X100;
-  return (int)(num / den); // inches * 100
-}
-
-const char* dirToStr(DirState s) {
-  switch (s) {
-    case DIR_FWR:  return "FWR";
-    case DIR_REV:  return "REV";
-    default:       return "STOP";
-  }
-}
-
-// Single easy-to-parse line (CSV) for Python
-// Format:
-// T,<DIR>,A1=<adc>,IN1=<in_x100>,MV1=<mv>,A2=<adc>,IN2=<in_x100>,MV2=<mv>
-void printTelemetryLine(int adc1, int adc2) {
-  int mv1 = adcToMilliVolts(adc1);
-  int mv2 = adcToMilliVolts(adc2);
-  int in1x100 = adcToInchesX100(adc1);
-  int in2x100 = adcToInchesX100(adc2);
-
-  Serial.print("T,");
-  Serial.print(dirToStr(dirState));
-  Serial.print(",A1=");
-  Serial.print(adc1);
-  Serial.print(",IN1=");
-  Serial.print(in1x100);
-  Serial.print(",MV1=");
-  Serial.print(mv1);
-  Serial.print(",A2=");
-  Serial.print(adc2);
-  Serial.print(",IN2=");
-  Serial.print(in2x100);
-  Serial.print(",MV2=");
-  Serial.println(mv2);
-}
-
-// LCD: show direction + either ADC or inches
- 
-
-// Handle a complete command line (trimmed, uppercased)
-// Commands:
-//   FWR
-//   REV
-//   STOP
-// Optional:
-//   READ   (prints one telemetry line immediately)
-void handleCommand(char* cmd) {
-  // Uppercase in-place
-  for (uint8_t i = 0; cmd[i]; i++) {
-    if (cmd[i] >= 'a' && cmd[i] <= 'z') cmd[i] = cmd[i] - 'a' + 'A';
+void processHoldingRegisters() {
+  // command register
+  switch (holdingRegisters[0]) {
+    case 0:
+      applyDirection(DIR_STOP);
+      break;
+    case 1:
+      applyDirection(DIR_FWR);
+      break;
+    case 2:
+      applyDirection(DIR_REV);
+      break;
+    default:
+      applyDirection(DIR_STOP);
+      holdingRegisters[0] = 0;
+      break;
   }
 
-  if (strcmp(cmd, "FWR") == 0) {
-    applyDirection(DIR_FWR);
-    Serial.println("OK,FWR");
-  } else if (strcmp(cmd, "REV") == 0) {
-    applyDirection(DIR_REV);
-    Serial.println("OK,REV");
-  } else if (strcmp(cmd, "STOP") == 0) {
-    applyDirection(DIR_STOP);
-    Serial.println("OK,STOP");
-  } else if (strcmp(cmd, "READ") == 0) {
-    int adc1 = readAvg(AD1);
-    int adc2 = readAvg(AD2);
-    printTelemetryLine(adc1, adc2);
-  } else {
-    Serial.print("ERR,UNKNOWN_CMD,");
-    Serial.println(cmd);
-  }
-}
-
-// Non-blocking serial line reader. Commands end with '\n' or '\r'.
-void pollSerialCommands() {
-  while (Serial.available() > 0) {
-    char c = (char)Serial.read();
-
-    if (c == '\n' || c == '\r') {
-      if (cmdLen > 0) {
-        cmdBuf[cmdLen] = '\0';
-        handleCommand(cmdBuf);
-        cmdLen = 0;
-      }
-    } else {
-      if (cmdLen < sizeof(cmdBuf) - 1) {
-        cmdBuf[cmdLen++] = c;
-      } else {
-        // overflow -> reset
-        cmdLen = 0;
-        Serial.println("ERR,BUF_OVERFLOW");
-      }
-    }
+  // zero request
+  if (holdingRegisters[1] != 0) {
+    linearEncoder.write(0);
+    holdingRegisters[1] = 0;  // auto-clear ack
   }
 }
 
@@ -194,27 +112,98 @@ void setup() {
 
   applyDirection(DIR_STOP);
 
-  Serial.begin(9600);
-  mySerial.begin(9600); // optional; not used below
+  Serial.begin(MODBUS_BAUD);
 
-  Serial.println("READY,LinearActuator");
-  Serial.println("CMDS:FWR|REV|STOP|READ");
+  modbus.configureHoldingRegisters(holdingRegisters, 2);
+  modbus.configureInputRegisters(inputRegisters, 3);
+  modbus.begin(SLAVE_ID, MODBUS_BAUD, SERIAL_8N1);
 }
 
 void loop() {
-  // 1) Receive commands (non-blocking)
-  pollSerialCommands();
+  modbus.poll();
+  processHoldingRegisters();
+  updateInputRegisters();
+}
 
-  // 2) Read sensors
-  int adc1 = readAvg(AD1);
-  int adc2 = readAvg(AD2);
+
+
+////check if encoder work
+// #include <Encoder.h>
+
+// #define ENC_A 2
+// #define ENC_B 3
+
+// Encoder myEnc(ENC_A, ENC_B);
+
+// long lastCount = 0;
+
+// void setup() {
+//   Serial.begin(115200);
+
+//   pinMode(ENC_A, INPUT_PULLUP);
+//   pinMode(ENC_B, INPUT_PULLUP);
+
+//   Serial.println("Encoder Test Started");
+// }
+
+// void loop() {
+//   long newCount = myEnc.read();
+
+//   if (newCount != lastCount) {
+//     Serial.print("Count: ");
+//     Serial.println(newCount);
+//     lastCount = newCount;
+//   }
+// }
+
+
+
+
+/////check if the Modbus work
+// #include <ModbusRTUSlave.h>
+
+// // ---------------- Modbus settings ----------------
+// static const uint8_t SLAVE_ID = 1;
+// static const unsigned long BAUD = 115200;
+
+// // Input registers:
+// // 0 = heartbeat (16-bit, increments every second)
+// // 1 = counter low word
+// // 2 = counter high word
+// uint16_t inputRegisters[3] = {0, 0, 0};
+
+// ModbusRTUSlave modbus(Serial);
+
+// // 32-bit counter
+// uint32_t counter32 = 0;
+// unsigned long lastUpdateMs = 0;
+
+// void updateRegisters() {
+//   inputRegisters[0] = (uint16_t)(counter32 & 0xFFFF);       // simple heartbeat too
+//   inputRegisters[1] = (uint16_t)(counter32 & 0xFFFF);       // low word
+//   inputRegisters[2] = (uint16_t)((counter32 >> 16) & 0xFFFF); // high word
+// }
+
+// void setup() {
+//   Serial.begin(BAUD);
+
+//   modbus.configureInputRegisters(inputRegisters, 3);
+//   modbus.begin(SLAVE_ID, BAUD, SERIAL_8N1);
+
+//   updateRegisters();
+// }
+
+// void loop() {
+//   modbus.poll();
+
+//   unsigned long now = millis();
+//   if (now - lastUpdateMs >= 100) {
+//     lastUpdateMs = now;
+//     counter32++;
+//     updateRegisters();
+//   }
+// }
+
+
 
  
-
-  // 4) Periodic telemetry stream (easy for Python to parse)
-  unsigned long now = millis();
-  if (now - lastTelemetryMs >= TELEMETRY_PERIOD_MS) {
-    lastTelemetryMs = now;
-    printTelemetryLine(adc1, adc2);
-  }
-}
